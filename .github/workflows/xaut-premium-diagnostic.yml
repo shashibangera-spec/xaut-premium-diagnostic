@@ -1,0 +1,118 @@
+
+name: XAUT Premium Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Inspect public Delta XAUT option ticker fields
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+          from datetime import datetime, timezone
+          from collections import defaultdict
+
+          url = (
+              "https://api.india.delta.exchange/v2/tickers"
+              "?contract_types=call_options,put_options"
+              "&underlying_asset_symbols=XAUT"
+          )
+
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "XAUT-Premium-Diagnostic/1.0"}
+          )
+
+          received_at = datetime.now(timezone.utc).isoformat()
+
+          with urllib.request.urlopen(request, timeout=15) as response:
+              payload = json.loads(response.read().decode("utf-8"))
+
+          if not payload.get("success"):
+              raise RuntimeError("Delta API did not return success=true")
+
+          rows = payload.get("result") or []
+          by_expiry = defaultdict(list)
+
+          for row in rows:
+              expiry = (
+                  row.get("settlement_time")
+                  or row.get("expiry")
+                  or "UNKNOWN"
+              )
+              by_expiry[expiry].append(row)
+
+          def usable(value):
+              try:
+                  return value is not None and float(value) > 0
+              except (TypeError, ValueError):
+                  return False
+
+          report = {
+              "diagnostic": "XAUT option premium field inspection",
+              "response_received_utc": received_at,
+              "api_timestamp": payload.get("meta", {}).get("timestamp"),
+              "total_ticker_rows": len(rows),
+              "expiries": {}
+          }
+
+          for expiry, contracts in sorted(by_expiry.items()):
+              counts = {
+                  "quotes.last_price": 0,
+                  "top_level.last_price": 0,
+                  "top_level.close": 0,
+                  "top_level.mark_price_observation_only": 0,
+                  "fallback_eligible": 0
+              }
+
+              samples = []
+
+              for row in contracts:
+                  quotes = row.get("quotes") or {}
+
+                  fields = {
+                      "quotes.last_price": quotes.get("last_price"),
+                      "top_level.last_price": row.get("last_price"),
+                      "top_level.close": row.get("close"),
+                      "top_level.mark_price_observation_only": row.get("mark_price")
+                  }
+
+                  for name, value in fields.items():
+                      if usable(value):
+                          counts[name] += 1
+
+                  if any(usable(fields[name]) for name in (
+                      "quotes.last_price",
+                      "top_level.last_price",
+                      "top_level.close"
+                  )):
+                      counts["fallback_eligible"] += 1
+
+                  if len(samples) < 5:
+                      samples.append({
+                          "symbol": row.get("symbol"),
+                          "expiry": expiry,
+                          "last_price": fields["quotes.last_price"],
+                          "top_level_last_price": fields["top_level.last_price"],
+                          "close": fields["top_level.close"],
+                          "mark_price_observation_only": fields[
+                              "top_level.mark_price_observation_only"
+                          ]
+                      })
+
+              report["expiries"][expiry] = {
+                  "contract_count": len(contracts),
+                  "populated_field_counts": counts,
+                  "sample_max_5": samples
+              }
+
+          print(json.dumps(report, indent=2, default=str))
+          PY
