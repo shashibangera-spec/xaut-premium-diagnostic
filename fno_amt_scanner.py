@@ -417,3 +417,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# Syntax validation is enforced by .github/workflows/scanner-syntax-check.yml
