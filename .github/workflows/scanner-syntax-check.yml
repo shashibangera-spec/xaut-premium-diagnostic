@@ -1,0 +1,40 @@
+name: Scanner syntax check
+
+on:
+  push:
+    paths:
+      - "fno_amt_scanner.py"
+      - ".github/workflows/scanner-syntax-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile scanner
+        run: python -m py_compile fno_amt_scanner.py
+      - name: Verify required imports
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          tree = ast.parse(Path("fno_amt_scanner.py").read_text())
+          imports = {
+              alias.name.split(".")[0]
+              for node in ast.walk(tree)
+              if isinstance(node, (ast.Import, ast.ImportFrom))
+              for alias in node.names
+          }
+          required = {"streamlit", "yfinance", "pandas", "numpy"}
+          missing = required - imports
+          if missing:
+              raise SystemExit(f"Missing imports: {sorted(missing)}")
+          print("Syntax and required-import checks passed.")
+          PY
