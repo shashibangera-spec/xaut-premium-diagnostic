@@ -330,7 +330,9 @@ def _make_nse_session():
         "Connection": "keep-alive",
     })
     try:
-        session.get(NSE_BASE, timeout=NSE_TIMEOUT)
+        # Match the working NIFTY collector: warm the option-chain page so
+        # NSE/Akamai cookies are established before the JSON API requests.
+        session.get(NSE_BASE + "/option-chain", timeout=NSE_TIMEOUT)
     except Exception:
         pass
     return session
@@ -351,8 +353,15 @@ def _as_float(value):
 
 def _nse_get_json(session, url, params=None):
     response = session.get(url, params=params, timeout=NSE_TIMEOUT)
+    if response.status_code in (401, 403):
+        # One bounded cookie refresh/retry, matching the NIFTY collector.
+        session.get(NSE_BASE + "/option-chain", timeout=NSE_TIMEOUT)
+        response = session.get(url, params=params, timeout=NSE_TIMEOUT)
     response.raise_for_status()
-    return response.json()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("NSE returned a non-object JSON response")
+    return payload
 
 
 def _futures_records(payload):
@@ -432,36 +441,58 @@ def _get_front_month_future(session, symbol):
 
 
 def _option_chain_metrics(session, symbol):
-    payload = _nse_get_json(session, NSE_API + "/option-chain-equities", {"symbol": symbol})
+    """Fetch the nearest-expiry equity chain through NSE's current v3 flow."""
+    contract_info = _nse_get_json(
+        session,
+        NSE_API + "/option-chain-contract-info",
+        {"symbol": symbol},
+    )
+    expiry_dates = (
+        contract_info.get("expiryDates")
+        or (contract_info.get("records") or {}).get("expiryDates")
+        or []
+    )
+    if not expiry_dates:
+        raise ValueError("NSE contract-info response contains no expiryDates")
+
+    # NSE's contract-info endpoint returns the nearest expiry first.
+    nearest_expiry = expiry_dates[0]
+    payload = _nse_get_json(
+        session,
+        NSE_API + "/option-chain-v3",
+        {"type": "Equity", "symbol": symbol, "expiry": nearest_expiry},
+    )
     records = payload.get("records") or {}
-    expiry_dates, chain = records.get("expiryDates") or [], records.get("data") or []
-    if not expiry_dates or not chain:
-        return {}
-    today = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
-    parsed = []
-    for expiry in expiry_dates:
-        try:
-            dt = pd.to_datetime(expiry, dayfirst=True)
-            if dt.normalize() >= today:
-                parsed.append((dt, expiry))
-        except Exception:
-            continue
-    if not parsed:
-        return {}
-    nearest_expiry = min(parsed, key=lambda x: x[0])[1]
-    rows = [r for r in chain if r.get("expiryDate") == nearest_expiry]
-    if not rows:
-        return {}
+    chain = records.get("data") or payload.get("data") or []
+    if not isinstance(chain, list) or not chain:
+        raise ValueError("NSE option-chain-v3 response contains no records.data")
 
-    def leg_value(row, side, key):
-        return _as_float((row.get(side) or {}).get(key))
+    underlying = _as_float(
+        records.get("underlyingValue", payload.get("underlyingValue"))
+    )
+    if underlying is None:
+        raise ValueError("NSE option-chain-v3 response has no underlyingValue")
 
-    calls = [(r, leg_value(r, "CE", "openInterest")) for r in rows]
-    puts = [(r, leg_value(r, "PE", "openInterest")) for r in rows]
-    calls = [(r, oi) for r, oi in calls if oi is not None]
-    puts = [(r, oi) for r, oi in puts if oi is not None]
-    call_wall = max(calls, key=lambda x: x[1]) if calls else None
-    put_wall = max(puts, key=lambda x: x[1]) if puts else None
+    def leg_value(row, side, *keys):
+        leg = row.get(side) or {}
+        for key in keys:
+            value = _as_float(leg.get(key))
+            if value is not None:
+                return value
+        return None
+
+    calls = [
+        (row, leg_value(row, "CE", "openInterest"))
+        for row in chain if isinstance(row, dict)
+    ]
+    puts = [
+        (row, leg_value(row, "PE", "openInterest"))
+        for row in chain if isinstance(row, dict)
+    ]
+    calls = [(row, oi) for row, oi in calls if oi is not None]
+    puts = [(row, oi) for row, oi in puts if oi is not None]
+    call_wall = max(calls, key=lambda item: item[1]) if calls else None
+    put_wall = max(puts, key=lambda item: item[1]) if puts else None
 
     def wall_text(pair, side):
         if not pair:
@@ -469,21 +500,32 @@ def _option_chain_metrics(session, symbol):
         row, oi = pair
         change = leg_value(row, side, "changeinOpenInterest")
         change_text = f"{change:+,.0f}" if change is not None else "n/a"
-        return f"{float(row.get('strikePrice', 0)):g} ({oi:,.0f} | {change_text})"
+        strike = _as_float(row.get("strikePrice")) or 0
+        return f"{strike:g} ({oi:,.0f} | {change_text})"
 
-    underlying = _as_float(records.get("underlyingValue"))
-    atm_row = min(rows, key=lambda r: abs((_as_float(r.get("strikePrice")) or 0) - underlying)) if underlying is not None else None
+    valid_rows = [
+        row for row in chain
+        if isinstance(row, dict) and _as_float(row.get("strikePrice")) is not None
+    ]
+    atm_row = min(
+        valid_rows,
+        key=lambda row: abs(float(row["strikePrice"]) - underlying),
+    ) if valid_rows else None
+
     iv_values, spreads = [], []
     if atm_row:
         for side in ("CE", "PE"):
             iv = leg_value(atm_row, side, "impliedVolatility")
             if iv is not None and iv > 0:
                 iv_values.append(iv)
-            bid, ask = leg_value(atm_row, side, "bidprice"), leg_value(atm_row, side, "askPrice")
+
+            bid = leg_value(atm_row, side, "bidprice", "bidPrice", "buyPrice1")
+            ask = leg_value(atm_row, side, "askPrice", "askprice", "sellPrice1")
             if bid is not None and ask is not None and bid >= 0 and ask >= bid:
-                mid = (bid + ask) / 2
-                if mid > 0:
-                    spreads.append((ask - bid) / mid * 100)
+                midpoint = (bid + ask) / 2
+                if midpoint > 0:
+                    spreads.append((ask - bid) / midpoint * 100)
+
     return {
         "call_wall": wall_text(call_wall, "CE"),
         "put_wall": wall_text(put_wall, "PE"),
