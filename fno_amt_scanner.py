@@ -9,6 +9,8 @@ import math
 import time
 import warnings
 from datetime import datetime
+
+import requests
 from typing import Any
 
 import numpy as np
@@ -305,6 +307,214 @@ def download_universe(symbols: tuple[str, ...]) -> tuple[dict[str, pd.DataFrame]
     return collected, sorted(set(failures))
 
 
+
+NSE_BASE = "https://www.nseindia.com"
+NSE_API = NSE_BASE + "/api"
+NSE_TIMEOUT = 8
+
+
+def _make_nse_session():
+    """Create a browser-like NSE session; curl_cffi is optional."""
+    try:
+        from curl_cffi import requests as curl_requests
+        session = curl_requests.Session(impersonate="chrome")
+    except Exception:
+        session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Referer": NSE_BASE + "/",
+        "Origin": NSE_BASE,
+        "X-Requested-With": "XMLHttpRequest",
+        "Connection": "keep-alive",
+    })
+    try:
+        session.get(NSE_BASE, timeout=NSE_TIMEOUT)
+    except Exception:
+        pass
+    return session
+
+
+@st.cache_resource(show_spinner=False)
+def _nse_session():
+    return _make_nse_session()
+
+
+def _as_float(value):
+    try:
+        number = float(str(value).replace(",", "").replace("%", "").strip())
+        return number if np.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _nse_get_json(session, url, params=None):
+    response = session.get(url, params=params, timeout=NSE_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def _futures_records(payload):
+    """Normalize legacy quote-derivative and newer NextApi payloads."""
+    if not isinstance(payload, dict):
+        return []
+    records = payload.get("stocks") or payload.get("data") or []
+    if isinstance(records, dict):
+        records = records.get("data", [])
+    normalized = []
+    for item in records if isinstance(records, list) else []:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata") or {}
+        trade = (item.get("marketDeptOrderBook") or {}).get("tradeInfo") or {}
+        instrument = item.get("instrumentType") or metadata.get("instrumentType") or item.get("instrument")
+        if instrument and "FUT" not in str(instrument).upper():
+            continue
+        expiry = item.get("expiryDate") or metadata.get("expiryDate")
+        oi_change_pct = item.get("pchangeinOpenInterest") or trade.get("pchangeinOpenInterest") or metadata.get("pchangeinOpenInterest")
+        price_change_pct = item.get("pChange") or item.get("pchange") or metadata.get("pChange") or metadata.get("pchange")
+        if oi_change_pct is None:
+            change = item.get("changeInOpenInterest") or trade.get("changeinOpenInterest")
+            oi = item.get("openInterest") or trade.get("openInterest")
+            change, oi = _as_float(change), _as_float(oi)
+            if change is not None and oi not in (None, 0):
+                oi_change_pct = change / (oi - change) * 100
+        normalized.append({"expiry": expiry, "oi_pct": _as_float(oi_change_pct), "price_pct": _as_float(price_change_pct)})
+    return normalized
+
+
+def _get_front_month_future(session, symbol):
+    try:
+        payload = _nse_get_json(session, NSE_API + "/quote-derivative", {"symbol": symbol})
+    except Exception:
+        try:
+            payload = _nse_get_json(session, NSE_API + "/NextApi/apiClient/GetQuoteApi", {
+                "functionName": "getSymbolDerivativesData", "symbol": symbol
+            })
+        except Exception:
+            return None
+    futures = _futures_records(payload)
+    if not futures:
+        return None
+    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
+
+    def expiry_key(item):
+        try:
+            return pd.to_datetime(item.get("expiry"), dayfirst=True).date()
+        except Exception:
+            return pd.Timestamp.max.date()
+
+    valid = [x for x in futures if x.get("expiry") and expiry_key(x) >= today]
+    selected = min(valid or futures, key=expiry_key)
+    oi_pct, price_pct = selected.get("oi_pct"), selected.get("price_pct")
+    if oi_pct is None:
+        return {"position": "Unavailable", "oi_label": "Unavailable"}
+    if price_pct is None:
+        position = "OI change only; price change unavailable"
+    elif oi_pct > 0 and price_pct > 0:
+        position = "Long Buildup"
+    elif oi_pct > 0 and price_pct < 0:
+        position = "Short Buildup"
+    elif oi_pct < 0 and price_pct > 0:
+        position = "Short Covering"
+    elif oi_pct < 0 and price_pct < 0:
+        position = "Long Unwinding"
+    else:
+        position = "Flat / mixed"
+    return {"position": position, "oi_label": f"{oi_pct:+.2f}%"}
+
+
+def _option_chain_metrics(session, symbol):
+    payload = _nse_get_json(session, NSE_API + "/option-chain-equities", {"symbol": symbol})
+    records = payload.get("records") or {}
+    expiry_dates, chain = records.get("expiryDates") or [], records.get("data") or []
+    if not expiry_dates or not chain:
+        return {}
+    today = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
+    parsed = []
+    for expiry in expiry_dates:
+        try:
+            dt = pd.to_datetime(expiry, dayfirst=True)
+            if dt.normalize() >= today:
+                parsed.append((dt, expiry))
+        except Exception:
+            continue
+    if not parsed:
+        return {}
+    nearest_expiry = min(parsed, key=lambda x: x[0])[1]
+    rows = [r for r in chain if r.get("expiryDate") == nearest_expiry]
+    if not rows:
+        return {}
+
+    def leg_value(row, side, key):
+        return _as_float((row.get(side) or {}).get(key))
+
+    calls = [(r, leg_value(r, "CE", "openInterest")) for r in rows]
+    puts = [(r, leg_value(r, "PE", "openInterest")) for r in rows]
+    calls = [(r, oi) for r, oi in calls if oi is not None]
+    puts = [(r, oi) for r, oi in puts if oi is not None]
+    call_wall = max(calls, key=lambda x: x[1]) if calls else None
+    put_wall = max(puts, key=lambda x: x[1]) if puts else None
+
+    def wall_text(pair, side):
+        if not pair:
+            return "Unavailable"
+        row, oi = pair
+        change = leg_value(row, side, "changeinOpenInterest")
+        change_text = f"{change:+,.0f}" if change is not None else "n/a"
+        return f"{float(row.get('strikePrice', 0)):g} ({oi:,.0f} | {change_text})"
+
+    underlying = _as_float(records.get("underlyingValue"))
+    atm_row = min(rows, key=lambda r: abs((_as_float(r.get("strikePrice")) or 0) - underlying)) if underlying is not None else None
+    iv_values, spreads = [], []
+    if atm_row:
+        for side in ("CE", "PE"):
+            iv = leg_value(atm_row, side, "impliedVolatility")
+            if iv is not None and iv > 0:
+                iv_values.append(iv)
+            bid, ask = leg_value(atm_row, side, "bidprice"), leg_value(atm_row, side, "askPrice")
+            if bid is not None and ask is not None and bid >= 0 and ask >= bid:
+                mid = (bid + ask) / 2
+                if mid > 0:
+                    spreads.append((ask - bid) / mid * 100)
+    return {
+        "call_wall": wall_text(call_wall, "CE"),
+        "put_wall": wall_text(put_wall, "PE"),
+        "atm_iv": f"{np.mean(iv_values):.2f}%" if iv_values else "Unavailable",
+        "atm_spread": f"{np.mean(spreads):.2f}%" if spreads else "Unavailable",
+    }
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _enrich_one_symbol(symbol):
+    """Short-lived per-symbol cache avoids repeat NSE calls on app reruns."""
+    session = _nse_session()
+    result = {
+        "Futures Positioning (% OI Δ)": "Unavailable",
+        "Top Call Wall": "Unavailable",
+        "Top Put Wall": "Unavailable",
+        "ATM IV %": "Unavailable",
+        "ATM Bid-Ask Spread %": "Unavailable",
+    }
+    try:
+        future = _get_front_month_future(session, symbol)
+        if future:
+            result["Futures Positioning (% OI Δ)"] = f"{future['position']} ({future['oi_label']})"
+    except Exception:
+        pass
+    try:
+        options = _option_chain_metrics(session, symbol)
+        for key, column in {
+            "call_wall": "Top Call Wall", "put_wall": "Top Put Wall",
+            "atm_iv": "ATM IV %", "atm_spread": "ATM Bid-Ask Spread %",
+        }.items():
+            if options.get(key):
+                result[column] = options[key]
+    except Exception:
+        pass
+    return result
+
 def main() -> None:
     st.title("📡 NSE F&O Auction Radar")
     st.caption(
@@ -317,6 +527,7 @@ def main() -> None:
         st.subheader("Scanner controls")
         max_rows = st.selectbox("Radar shortlist", [10, 15, 20, 30], index=1)
         min_score = st.slider("Minimum radar score", 0, 100, 60, 5)
+        enable_stage2 = st.toggle("Enable live NSE Futures OI & Options check", value=True)
         force_refresh = st.button("Refresh market data", use_container_width=True)
         st.caption(f"Universe: {len(FNO_SYMBOLS)} configured symbols")
         st.caption("Data: Yahoo Finance · 30m · up to 60 days")
@@ -356,6 +567,25 @@ def main() -> None:
     stale_count = len(radar) - len(fresh)
     shortlist = fresh[fresh["Radar Score"] >= min_score].head(max_rows)
 
+    stage2_columns = [
+        "Futures Positioning (% OI Δ)", "Top Call Wall", "Top Put Wall",
+        "ATM IV %", "ATM Bid-Ask Spread %",
+    ]
+    for column in stage2_columns:
+        shortlist[column] = "Disabled" if not enable_stage2 else "Unavailable"
+    if enable_stage2 and not shortlist.empty:
+        stage2_progress = st.progress(0, text="Checking NSE derivatives for shortlisted stocks…")
+        stage2_rows = []
+        symbols_to_check = shortlist["Symbol"].tolist()[:max_rows]
+        for idx, symbol in enumerate(symbols_to_check):
+            stage2_rows.append(_enrich_one_symbol(symbol))
+            stage2_progress.progress((idx + 1) / len(symbols_to_check), text=f"NSE derivatives: {idx + 1}/{len(symbols_to_check)}")
+            if idx + 1 < len(symbols_to_check):
+                time.sleep(0.35)
+        stage2_progress.empty()
+        for column in stage2_columns:
+            shortlist[column] = [item.get(column, "Unavailable") for item in stage2_rows]
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Universe", len(FNO_SYMBOLS))
     c2.metric("Data received", len(market_data))
@@ -377,7 +607,7 @@ def main() -> None:
             "Auction Bias", "Market Structure", "Previous Day VAL / POC / VAH",
             "5-Session VAL / POC / VAH", "Developing VAL / POC / VAH",
             "1h IB Low / High", "30m Bars Today", "Relative Volume Pace",
-            "Last Candle IST", "Data Age (min)",
+            "Last Candle IST", "Data Age (min)", *stage2_columns,
         ]
         st.dataframe(
             shortlist[display_cols],
@@ -399,6 +629,9 @@ def main() -> None:
                 f"Score {row['Radar Score']}/100"
             ):
                 st.write(row["Why on radar"])
+                st.markdown("**Stage 2 · Live NSE derivatives confirmation**")
+                for column in stage2_columns:
+                    st.write("**{}:** {}".format(column, row.get(column, "Unavailable")))
                 st.write(f"**Structure:** {row['Market Structure']}")
                 st.write(f"**Previous day value (VAL / POC / VAH):** {row['Previous Day VAL / POC / VAH']}")
                 st.write(f"**Five-session value:** {row['5-Session VAL / POC / VAH']}")
@@ -409,9 +642,9 @@ def main() -> None:
 
     st.caption(
         "Important: This is an auction-structure watchlist, not a buy/sell "
-        "recommendation. Yahoo Finance data may be delayed, incomplete or "
-        "unavailable. Option-chain and futures OI confirmation are not yet "
-        "included in this rebuilt first version."
+        "recommendation. Yahoo Finance candles may be delayed or incomplete. "
+        "NSE Stage-2 fields are best-effort live checks and may be unavailable "
+        "when NSE blocks requests or times out; they are not guaranteed real-time."
     )
 
 
