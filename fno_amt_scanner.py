@@ -396,6 +396,12 @@ def _get_front_month_future(session, symbol):
             return None
     futures = _futures_records(payload)
     if not futures:
+        try:
+            payload = _nse_get_json(session, NSE_API + "/NextApi/apiClient/GetQuoteApi", {"functionName": "getSymbolDerivativesData", "symbol": symbol})
+            futures = _futures_records(payload)
+        except Exception:
+            return None
+    if not futures:
         return None
     today = pd.Timestamp.now(tz="Asia/Kolkata").date()
 
